@@ -278,6 +278,7 @@ loader::result<module> load_impl(std::span<const std::byte> image, std::span<std
     if (auto e = place_module(image, arena, used, m); e != error::OK) return loader::unexpected(e);
     if (auto e = apply_relocs(m, resolve);            e != error::OK) return loader::unexpected(e);
     if (auto e = register_unwind(&m, 1, arena, used); e != error::OK) return loader::unexpected(e);
+    m.used = used;   // the real end: alignment padding and the sorted .ARM.exidx table included
     scl_cache_clean_invalidate(arena.data(), used);
     if (ctors) run_ctors(m);
     return m;
