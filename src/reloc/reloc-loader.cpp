@@ -40,6 +40,7 @@ constexpr uint32_t SHT_SYMTAB     = 2;
 constexpr uint32_t SHT_NOBITS     = 8;
 constexpr uint32_t SHT_REL        = 9;
 constexpr uint32_t SHT_INIT_ARRAY = 14;
+constexpr uint32_t SHF_WRITE      = 1;
 constexpr uint32_t SHF_ALLOC      = 2;
 constexpr uint16_t SHN_UNDEF = 0;
 constexpr uint16_t SHN_ABS   = 0xfff1;
@@ -116,11 +117,22 @@ struct sym_env {
 
 // ---- phase helpers (shared by load and load_set) ----------------------------
 
-// Place @p image's SHF_ALLOC sections into @p arena starting at *used (packed,
-// so load_set can pack several modules); fill @p m and mark it placed. Does NOT
-// apply relocations or run constructors.
-error place_module(std::span<const std::byte> image, std::span<std::byte> arena,
-                   uint32_t& used, module& m) noexcept {
+inline uint32_t addr_of_buf(std::span<std::byte> b) noexcept {
+    return static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(b.data()));
+}
+
+// Write address of section @p i (its run address + its area's delta).
+inline std::byte* write_ptr(const module& m, uint16_t i, uint32_t run_addr) noexcept {
+    const int32_t d = ((m.in_data >> i) & 1u) ? m.data_delta : m.code_delta;
+    return reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(run_addr + static_cast<uint32_t>(d)));
+}
+
+// Place @p image's SHF_ALLOC sections: into @p code from *cu (packed, so
+// load_set can pack several modules) and, if @p split, the writable ones into
+// @p data from *du instead. Fill @p m and mark it placed. Does NOT apply
+// relocations or run constructors.
+error place_split(std::span<const std::byte> image, area code, uint32_t& cu,
+                  area data, uint32_t& du, bool split, module& m) noexcept {
     if (image.size() < 52) return error::NOT_ELF;
     if (!(load8(image, 0) == 0x7f && load8(image, 1) == 'E' &&
           load8(image, 2) == 'L' && load8(image, 3) == 'F')) return error::NOT_ELF;
@@ -130,33 +142,50 @@ error place_module(std::span<const std::byte> image, std::span<std::byte> arena,
 
     m = module{};
     m.machine = machine;
-    m.image = image; m.arena = arena;
+    m.image = image; m.arena = code.buf;
+    const uint32_t cbuf = addr_of_buf(code.buf), dbuf = addr_of_buf(data.buf);
+    m.code_run   = code.run ? code.run : cbuf;
+    m.data_run   = split ? (data.run ? data.run : dbuf) : m.code_run;
+    m.code_delta = static_cast<int32_t>(cbuf - m.code_run);
+    m.data_delta = split ? static_cast<int32_t>(dbuf - m.data_run) : m.code_delta;
     m.shoff = load_word(image, EH_SHOFF);
     m.shentsize = load16(image, EH_SHENTSIZE);
     m.shnum = load16(image, EH_SHNUM);
     if (m.shnum == 0 || m.shnum > MAX_SECTIONS) return error::BAD_SECTION;
     sh_reader sh{image, m.shoff, m.shentsize};
-    const uint32_t abase = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(arena.data()));
     for (uint16_t i = 0; i < m.shnum; ++i) {
         if (sh.f(i, SH_TYPE) == SHT_SYMTAB) m.symtab_idx = i;
-        if (!(sh.f(i, SH_FLAGS) & SHF_ALLOC)) continue;
+        const uint32_t flags = sh.f(i, SH_FLAGS);
+        if (!(flags & SHF_ALLOC)) continue;
+        const bool to_data = split && (flags & SHF_WRITE);
+        std::span<std::byte> buf = to_data ? data.buf : code.buf;
+        uint32_t& used = to_data ? du : cu;
         const uint32_t sz = sh.f(i, SH_SIZE), align = sh.f(i, SH_ADDRALIGN);
         used = align_up(used, align ? align : 4);
-        if (used + sz > arena.size()) return error::OUT_OF_MEMORY;
-        m.sec_base[i] = abase + used;
+        if (used + sz > buf.size()) return error::OUT_OF_MEMORY;
+        m.sec_base[i] = (to_data ? m.data_run : m.code_run) + used;
+        if (to_data) m.in_data |= (std::uint64_t{1} << i);
         if (sh.f(i, SH_TYPE) == SHT_NOBITS) {
-            std::memset(arena.data() + used, 0, sz);              // .bss
+            std::memset(buf.data() + used, 0, sz);                // .bss
         } else {
             const uint32_t off = sh.f(i, SH_OFFSET);
             if (off + sz > image.size()) return error::BAD_SECTION;
-            std::memcpy(arena.data() + used, image.data() + off, sz);
+            std::memcpy(buf.data() + used, image.data() + off, sz);
         }
-        m.used += sz;
-        used   += sz;
+        if (!to_data) m.used += sz;
+        used += sz;
     }
+    m.data_used = split ? du : 0;
     if (m.symtab_idx == 0) return error::BAD_SECTION;
     m.valid = true;   // "placed" — sym() works now (needed for cross-module resolve)
     return error::OK;
+}
+
+// Single arena (load, load_no_init, load_set): everything packed into @p arena.
+error place_module(std::span<const std::byte> image, std::span<std::byte> arena,
+                   uint32_t& used, module& m) noexcept {
+    uint32_t unused = 0;
+    return place_split(image, area{arena, 0}, used, area{}, unused, false, m);
 }
 
 // RISC-V: SHT_RELA sections (explicit addends). A PCREL_LO12_I/_S names the
@@ -175,7 +204,7 @@ error apply_relocs_riscv(module& m, const sh_reader& sh, sym_env& env) noexcept 
             const uint8_t  type     = static_cast<uint8_t>(r_info & 0xffu);
             if (type == loader::riscv::R_ALIGN || type == loader::riscv::R_RELAX) continue;
             const uint32_t P  = tbase + r_offset;
-            std::byte*     pp = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(P));
+            std::byte*     pp = write_ptr(m, tgt, P);
             const uint32_t S  = env.addr_of(r_info >> 8);
             if (!env.ok) return error::SYMBOL_NOT_FOUND;
             loader::riscv::context ctx{S, r_addend, P, 0};
@@ -233,7 +262,7 @@ error apply_relocs(module& m, loader::symbol_source und) noexcept {
             const uint32_t r_info   = load_word(m.image, roff + o + REL_INFO);
             const uint8_t  type     = static_cast<uint8_t>(r_info & 0xffu);
             const uint32_t P        = tbase + r_offset;
-            std::byte*     pp = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(P));
+            std::byte*     pp = write_ptr(m, tgt, P);
             const uint32_t S  = env.addr_of(r_info >> 8);
             if (!env.ok) return error::SYMBOL_NOT_FOUND;
 
@@ -261,10 +290,15 @@ inline uint32_t prel31_target(uint32_t where, uint32_t w) noexcept {
 // A partial link leaves one .ARM.exidx section per function group, unsorted, but the
 // unwinder binary-searches one table. Build that table at the end of the arena and
 // register it for the whole arena. Entries hold PREL31 values, so they are recomputed.
-error register_unwind(const module* mods, int n, std::span<std::byte> arena, uint32_t& used) noexcept {
+// @p arena is the code area's buffer, @p run_base its run address; the table is
+// read and written through the buffer, its values are run addresses. Registered
+// only if @p do_register (the code is at its run address).
+error register_unwind(module* mods, int n, std::span<std::byte> arena, uint32_t& used,
+                      uint32_t run_base, bool do_register) noexcept {
     struct entry { uint32_t fn, tab; };   // tab: an inline word, or the extab's address
     used = align_up(used, 8);
     auto* table = reinterpret_cast<entry*>(arena.data() + used);
+    const uint32_t trun = run_base + used;
     const uint32_t cap = static_cast<uint32_t>((arena.size() - used) / sizeof(entry));
     uint32_t count = 0;
     for (int k = 0; k < n; ++k) {
@@ -275,7 +309,7 @@ error register_unwind(const module* mods, int n, std::span<std::byte> arena, uin
             const uint32_t base = m.sec_base[i], sz = sh.f(i, SH_SIZE);
             for (uint32_t o = 0; o + 8 <= sz; o += 8) {
                 if (count >= cap) return error::OUT_OF_MEMORY;
-                const auto* w = reinterpret_cast<const uint32_t*>(static_cast<std::uintptr_t>(base + o));
+                const auto* w = reinterpret_cast<const uint32_t*>(write_ptr(m, i, base + o));
                 entry e{prel31_target(base + o, w[0]), w[1]};
                 if (e.tab != 1u && !(e.tab & 0x80000000u)) e.tab = prel31_target(base + o + 4, e.tab);
                 uint32_t j = count++;
@@ -284,18 +318,22 @@ error register_unwind(const module* mods, int n, std::span<std::byte> arena, uin
             }
         }
     }
-    const uint32_t tbase = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(table));
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t at = tbase + i * 8u;
+        const uint32_t at = trun + i * 8u;
         const uint32_t tab = table[i].tab;
         const uint32_t fn = (table[i].fn - at) & 0x7fffffffu;
         table[i].fn = fn;
         if (tab != 1u && !(tab & 0x80000000u)) table[i].tab = (tab - (at + 4u)) & 0x7fffffffu;
     }
     used += count * sizeof(entry);
-    const uint32_t abase = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(arena.data()));
-    dl_exidx_unregister(abase);
-    if (count) dl_exidx_register(abase, used, tbase, static_cast<int>(count));
+    if (n == 1) {
+        mods[0].exidx_base  = count ? trun : 0;
+        mods[0].exidx_count = count;
+    }
+    if (do_register) {
+        dl_exidx_unregister(run_base);
+        if (count) dl_exidx_register(run_base, used, trun, static_cast<int>(count));
+    }
     return error::OK;
 }
 
@@ -337,13 +375,32 @@ loader::result<module> load_impl(std::span<const std::byte> image, std::span<std
     uint32_t used = 0;
     if (auto e = place_module(image, arena, used, m); e != error::OK) return loader::unexpected(e);
     if (auto e = apply_relocs(m, resolve);            e != error::OK) return loader::unexpected(e);
-    if (auto e = register_unwind(&m, 1, arena, used); e != error::OK) return loader::unexpected(e);
+    if (auto e = register_unwind(&m, 1, arena, used, m.code_run, true); e != error::OK)
+        return loader::unexpected(e);
     m.used = used;   // the real end: alignment padding and the sorted .ARM.exidx table included
     scl_cache_clean_invalidate(arena.data(), used);
     if (ctors) run_ctors(m);
     return m;
 }
 }  // namespace
+
+loader::result<module> load_split_no_init(std::span<const std::byte> image, area code, area data,
+                                          loader::symbol_source resolve) noexcept {
+    loader_guard guard;
+    module m{};
+    uint32_t cu = 0, du = 0;
+    if (auto e = place_split(image, code, cu, data, du, true, m); e != error::OK)
+        return loader::unexpected(e);
+    if (auto e = apply_relocs(m, resolve); e != error::OK) return loader::unexpected(e);
+    const bool in_place = m.code_delta == 0;
+    if (auto e = register_unwind(&m, 1, code.buf, cu, m.code_run, in_place); e != error::OK)
+        return loader::unexpected(e);
+    m.used      = cu;   // the code area's real end (padding and the exidx table included)
+    m.data_used = du;
+    scl_cache_clean_invalidate(code.buf.data(), cu);
+    if (du) scl_cache_clean_invalidate(data.buf.data(), du);
+    return m;
+}
 
 loader::result<module> load(std::span<const std::byte> image, std::span<std::byte> arena,
                             loader::symbol_source resolve) noexcept {
@@ -384,7 +441,8 @@ loader::result<module_set> load_set(std::span<const std::span<const std::byte>> 
     loader::symbol_source ss{ set_resolve, &sc };
     for (int i = 0; i < set.n; ++i)
         if (auto e = apply_relocs(set.mods[i], ss); e != error::OK) return loader::unexpected(e);
-    if (auto e = register_unwind(set.mods, set.n, arena, used); e != error::OK) return loader::unexpected(e);
+    if (auto e = register_unwind(set.mods, set.n, arena, used, addr_of_buf(arena), true); e != error::OK)
+        return loader::unexpected(e);
     scl_cache_clean_invalidate(arena.data(), used);
     for (int i = 0; i < set.n; ++i) run_ctors(set.mods[i]); // phase 3: run all ctors
     return set;

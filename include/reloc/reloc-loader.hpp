@@ -50,6 +50,15 @@ struct module {
     std::uint16_t shentsize{};                ///< Section-header entry size.
     std::uint16_t symtab_idx{};               ///< Section index of `.symtab`.
     std::uint16_t machine{};                  ///< e_machine: 40 = ARM, 243 = RISC-V.
+    // Split loads (load_split_no_init); for a single-arena load: data = code.
+    std::uint32_t code_run{};                 ///< Run address of the code area.
+    std::uint32_t data_run{};                 ///< Run address of the data area.
+    std::uint32_t data_used{};                ///< Bytes of the data area consumed.
+    std::int32_t  code_delta{};               ///< write address - run address (code).
+    std::int32_t  data_delta{};               ///< write address - run address (data).
+    std::uint64_t in_data{};                  ///< Bit i: section i is in the data area.
+    std::uint32_t exidx_base{};               ///< Sorted .ARM.exidx table (run address), or 0.
+    std::uint32_t exidx_count{};              ///< Its entries (8 bytes each).
     bool valid{false};
 
     explicit operator bool() const noexcept { return valid; }
@@ -76,6 +85,36 @@ loader::result<module> load(std::span<const std::byte> image,
 loader::result<module> load_no_init(std::span<const std::byte> image,
                                     std::span<std::byte>       arena,
                                     loader::symbol_source      resolve) noexcept;
+
+/**
+ * @brief One area of a split load: @p buf is where the bytes are written,
+ *        @p run the address they will run at (0: the address of @p buf).
+ *
+ * They differ when the code is linked for memory that cannot be written in
+ * place (flash): it is loaded into a RAM buffer, then copied there.
+ */
+struct area {
+    std::span<std::byte> buf{};
+    std::uint32_t        run{0};
+};
+
+/**
+ * @brief Like load_no_init(), but the sections go to two areas: those that
+ *        are not writable (code, constants, `.ARM.exidx`, `.ARM.extab`) to
+ *        @p code, the writable ones (`.data`, `.bss`, `.init_array`,
+ *        `.fini_array`) to @p data. The sorted `.ARM.exidx` table is built
+ *        at the end of @p code.
+ *
+ * Every address the loader computes (symbols, relocations, section_ranges(),
+ * sym(), the exidx table) is a run address. The table is registered with the
+ * unwinder (for the code area's run range) only when @p code is written in
+ * place (`run` 0 or equal to `buf`); else the caller registers
+ * `exidx_base` / `exidx_count` once the code is at its run address.
+ * `used` is the code area's consumption, `data_used` the data area's.
+ */
+loader::result<module> load_split_no_init(std::span<const std::byte> image,
+                                          area code, area data,
+                                          loader::symbol_source resolve) noexcept;
 
 /// One loaded section: runtime address and size in bytes.
 struct section_range {
