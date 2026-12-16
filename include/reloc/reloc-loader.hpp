@@ -32,7 +32,7 @@ namespace reloc {
 /// Fixed cap on section-header count (freestanding: no heap for the base table).
 inline constexpr int MAX_SECTIONS = 48;
 /// Fixed cap on modules linked together by load_set().
-inline constexpr int MAX_SET = 4;
+inline constexpr int MAX_SET = 16;
 
 /**
  * @brief A loaded ET_REL module. Its SHF_ALLOC sections live in @ref arena;
@@ -164,6 +164,19 @@ loader::result<module_set> load_set(std::span<const std::span<const std::byte>> 
 
 /// @brief Runtime address of an exported symbol searched across all modules, or 0.
 std::uint32_t sym(const module_set& s, std::string_view name) noexcept;
+
+/// load_set() in two areas, without constructors: like load_split_no_init()
+/// for a group of modules that may import each other (cycles too). Their
+/// code is packed into @p code and their writable sections into @p data,
+/// in @p images order; imports resolve to the group's own exports first,
+/// then to @p resolve. One sorted `.ARM.exidx` table for the whole group is
+/// put at the end of the code area (registered at @p code's run address).
+/// The caller runs the constructors (section_ranges()). In each module,
+/// `used` is the code area's end and `data_used` the data area's. The set
+/// is written to @p out (it is large: a caller may keep it off its stack).
+loader::error load_split_set_no_init(
+    std::span<const std::span<const std::byte>> images, area code, area data,
+    loader::symbol_source resolve, module_set& out) noexcept;
 
 }  // namespace reloc
 

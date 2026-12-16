@@ -24,7 +24,9 @@ typedef struct { unsigned w0, w1; } exidx_entry_t;
 extern exidx_entry_t __exidx_start[] __attribute__((weak));  /**< First entry of main's own .ARM.exidx. */
 extern exidx_entry_t __exidx_end[] __attribute__((weak));    /**< One past main's last .ARM.exidx entry. */
 
-#define DL_EXIDX_MAX 8   /**< Max simultaneously-registered loaded-image exidx tables. */
+#ifndef DL_EXIDX_MAX
+#define DL_EXIDX_MAX 16  /**< Max simultaneously-registered loaded-image exidx tables. */
+#endif
 
 /** @brief A loaded image's registered (relocated) .ARM.exidx range. */
 typedef struct {

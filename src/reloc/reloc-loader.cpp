@@ -448,6 +448,32 @@ loader::result<module_set> load_set(std::span<const std::span<const std::byte>> 
     return set;
 }
 
+loader::error load_split_set_no_init(
+    std::span<const std::span<const std::byte>> images, area code, area data,
+    loader::symbol_source resolve, module_set& set) noexcept {
+    loader_guard guard;
+    set = module_set{};
+    if (images.empty() || images.size() > MAX_SET) return error::OUT_OF_MEMORY;
+    uint32_t cu = 0, du = 0;
+    for (auto img : images) {                              // phase 1: place all
+        if (auto e = place_split(img, code, cu, data, du, true, set.mods[set.n]); e != error::OK)
+            return e;
+        ++set.n;
+    }
+    set_ctx sc{ set.mods, set.n, resolve };                // phase 2: resolve all
+    loader::symbol_source ss{ set_resolve, &sc };
+    for (int i = 0; i < set.n; ++i)
+        if (auto e = apply_relocs(set.mods[i], ss); e != error::OK) return e;
+    const uint32_t code_run = set.mods[0].code_run;
+    const bool in_place = set.mods[0].code_delta == 0;
+    if (auto e = register_unwind(set.mods, set.n, code.buf, cu, code_run, in_place); e != error::OK)
+        return e;
+    for (int i = 0; i < set.n; ++i) { set.mods[i].used = cu; set.mods[i].data_used = du; }
+    scl_cache_clean_invalidate(code.buf.data(), cu);
+    if (du) scl_cache_clean_invalidate(data.buf.data(), du);
+    return error::OK;
+}
+
 std::uint32_t sym(const module& m, std::string_view name) noexcept {
     if (!m.valid || m.symtab_idx == 0) return 0;
     sh_reader sh{m.image, m.shoff, m.shentsize};
@@ -459,6 +485,9 @@ std::uint32_t sym(const module& m, std::string_view name) noexcept {
         const uint32_t so = symtab_off + o;
         const uint16_t shndx = load16(m.image, so + ST_SHNDX);
         if (shndx == SHN_UNDEF || shndx >= m.shnum || m.sec_base[shndx] == 0) continue;
+        // Exports only: a static (STB_LOCAL) symbol of one module never
+        // answers another module's import of the same name.
+        if ((std::to_integer<uint8_t>(m.image[so + ST_INFO]) >> 4) == 0) continue;
         if (name_at(strtab, load_word(m.image, so + ST_NAME)) != name) continue;
         // Preserve the symbol's own ARM/Thumb bit; do not force Thumb.
         return m.sec_base[shndx] + load_word(m.image, so + ST_VALUE);
