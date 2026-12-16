@@ -5,6 +5,7 @@
  */
 #include "reloc/reloc-loader.hpp"
 #include "loader/arm-reloc.hpp"
+#include "reloc/riscv-reloc.hpp"
 #include "loader/elf-types.hpp"
 #include "loader/detail/bytes.hpp"     // load_word / name_at
 #include "scl/os-hooks.h"
@@ -32,6 +33,8 @@ using std::uint32_t;
 // ---- ELF constants we need (ET_REL side; the rest live in elf-types.hpp) ----
 constexpr uint16_t ET_REL   = 1;
 constexpr uint16_t EM_ARM   = 40;
+constexpr uint16_t EM_RISCV = 243;
+constexpr uint32_t SHT_RELA       = 4;
 constexpr uint32_t SHT_PROGBITS   = 1;
 constexpr uint32_t SHT_SYMTAB     = 2;
 constexpr uint32_t SHT_NOBITS     = 8;
@@ -48,8 +51,8 @@ constexpr uint32_t SH_NAME = 0, SH_TYPE = 4, SH_FLAGS = 8, SH_OFFSET = 16,
                    SH_SIZE = 20, SH_LINK = 24, SH_INFO = 28, SH_ADDRALIGN = 32,
                    SH_ENTSIZE = 36;
 constexpr uint32_t ST_NAME = 0, ST_VALUE = 4, ST_INFO = 12, ST_SHNDX = 14;
-constexpr uint32_t REL_OFFSET = 0, REL_INFO = 4;
-constexpr uint32_t SYMSZ = 16, RELSZ = 8;
+constexpr uint32_t REL_OFFSET = 0, REL_INFO = 4, RELA_ADDEND = 8;
+constexpr uint32_t SYMSZ = 16, RELSZ = 8, RELASZ = 12;
 
 inline uint16_t load16(std::span<const std::byte> s, uint32_t off) noexcept {
     if (off + 2u > s.size()) return 0;
@@ -121,10 +124,12 @@ error place_module(std::span<const std::byte> image, std::span<std::byte> arena,
     if (image.size() < 52) return error::NOT_ELF;
     if (!(load8(image, 0) == 0x7f && load8(image, 1) == 'E' &&
           load8(image, 2) == 'L' && load8(image, 3) == 'F')) return error::NOT_ELF;
-    if (load16(image, EH_MACHINE) != EM_ARM) return error::NOT_ARM32;
+    const uint16_t machine = load16(image, EH_MACHINE);
+    if (machine != EM_ARM && machine != EM_RISCV) return error::NOT_ARM32;
     if (load16(image, EH_TYPE)    != ET_REL) return error::BAD_SECTION;
 
     m = module{};
+    m.machine = machine;
     m.image = image; m.arena = arena;
     m.shoff = load_word(image, EH_SHOFF);
     m.shentsize = load16(image, EH_SHENTSIZE);
@@ -154,6 +159,59 @@ error place_module(std::span<const std::byte> image, std::span<std::byte> arena,
     return error::OK;
 }
 
+// RISC-V: SHT_RELA sections (explicit addends). A PCREL_LO12_I/_S names the
+// auipc of its PCREL_HI20 (a label at that instruction), so the matching
+// HI20 is looked up in the same section by its site address.
+error apply_relocs_riscv(module& m, const sh_reader& sh, sym_env& env) noexcept {
+    for (uint16_t i = 0; i < m.shnum; ++i) {
+        if (sh.f(i, SH_TYPE) != SHT_RELA) continue;
+        const uint16_t tgt = static_cast<uint16_t>(sh.f(i, SH_INFO));
+        if (tgt >= m.shnum || m.sec_base[tgt] == 0) continue;   // reloc for a non-loaded section
+        const uint32_t tbase = m.sec_base[tgt], roff = sh.f(i, SH_OFFSET), rsz = sh.f(i, SH_SIZE);
+        for (uint32_t o = 0; o + RELASZ <= rsz; o += RELASZ) {
+            const uint32_t r_offset = load_word(m.image, roff + o + REL_OFFSET);
+            const uint32_t r_info   = load_word(m.image, roff + o + REL_INFO);
+            const uint32_t r_addend = load_word(m.image, roff + o + RELA_ADDEND);
+            const uint8_t  type     = static_cast<uint8_t>(r_info & 0xffu);
+            if (type == loader::riscv::R_ALIGN || type == loader::riscv::R_RELAX) continue;
+            const uint32_t P  = tbase + r_offset;
+            std::byte*     pp = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(P));
+            const uint32_t S  = env.addr_of(r_info >> 8);
+            if (!env.ok) return error::SYMBOL_NOT_FOUND;
+            loader::riscv::context ctx{S, r_addend, P, 0};
+            if (type == loader::riscv::R_PCREL_LO12_I || type == loader::riscv::R_PCREL_LO12_S) {
+                const uint32_t auipc = S + r_addend;
+                bool found = false;
+                for (uint32_t q = 0; q + RELASZ <= rsz; q += RELASZ) {
+                    const uint32_t qi = load_word(m.image, roff + q + REL_INFO);
+                    if ((qi & 0xffu) != loader::riscv::R_PCREL_HI20) continue;
+                    const uint32_t qp = tbase + load_word(m.image, roff + q + REL_OFFSET);
+                    if (qp != auipc) continue;
+                    const uint32_t qs = env.addr_of(qi >> 8);
+                    if (!env.ok) return error::SYMBOL_NOT_FOUND;
+                    ctx.hi_value = qs + load_word(m.image, roff + q + RELA_ADDEND) - qp;
+                    found = true;
+                    break;
+                }
+                if (!found) {
+                    scl_log_puts("[scl] riscv: PCREL_LO12 without its PCREL_HI20\n");
+                    return error::BAD_SECTION;
+                }
+            }
+            if (auto e = loader::riscv::apply(type, pp, ctx); e != error::OK) {
+                if (e == error::UNSUPPORTED_RELOC) {
+                    scl_log_puts("[scl] riscv: unsupported relocation type ");
+                    scl_log_putc(static_cast<char>('0' + type / 10));
+                    scl_log_putc(static_cast<char>('0' + type % 10));
+                    scl_log_putc('\n');
+                }
+                return e;
+            }
+        }
+    }
+    return error::OK;
+}
+
 // Apply @p m's relocations; UND symbols resolved through @p und.
 error apply_relocs(module& m, loader::symbol_source und) noexcept {
     sh_reader sh{m.image, m.shoff, m.shentsize};
@@ -162,6 +220,8 @@ error apply_relocs(module& m, loader::symbol_source und) noexcept {
     const uint16_t strtab_idx = static_cast<uint16_t>(sh.f(m.symtab_idx, SH_LINK));
     auto strtab = m.image.subspan(sh.f(strtab_idx, SH_OFFSET), sh.f(strtab_idx, SH_SIZE));
     sym_env env{m, m.image, symtab_off, symtab_sz, strtab, und};
+
+    if (m.machine == EM_RISCV) return apply_relocs_riscv(m, sh, env);
 
     for (uint16_t i = 0; i < m.shnum; ++i) {
         if (sh.f(i, SH_TYPE) != SHT_REL) continue;

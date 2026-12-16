@@ -49,6 +49,7 @@ struct module {
     std::uint32_t shoff{};                    ///< Section-header table offset.
     std::uint16_t shentsize{};                ///< Section-header entry size.
     std::uint16_t symtab_idx{};               ///< Section index of `.symtab`.
+    std::uint16_t machine{};                  ///< e_machine: 40 = ARM, 243 = RISC-V.
     bool valid{false};
 
     explicit operator bool() const noexcept { return valid; }
