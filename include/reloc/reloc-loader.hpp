@@ -64,6 +64,36 @@ loader::result<module> load(std::span<const std::byte> image,
                             std::span<std::byte>       arena,
                             loader::symbol_source      resolve) noexcept;
 
+/**
+ * @brief Like load(), but does **not** run `.init_array`.
+ *
+ * For a caller that must run the constructors itself, in another context:
+ * the thread that will own the module (so what the constructors allocate
+ * belongs to it), or another core (code of another ISA). Get the arrays
+ * with section_ranges() and call their entries in order.
+ */
+loader::result<module> load_no_init(std::span<const std::byte> image,
+                                    std::span<std::byte>       arena,
+                                    loader::symbol_source      resolve) noexcept;
+
+/// One loaded section: runtime address and size in bytes.
+struct section_range {
+    std::uint32_t base{};
+    std::uint32_t size{};
+};
+
+inline constexpr std::uint32_t SHT_INIT_ARRAY_TYPE = 14;   ///< `.init_array`
+inline constexpr std::uint32_t SHT_FINI_ARRAY_TYPE = 15;   ///< `.fini_array`
+
+/**
+ * @brief The loaded sections of ELF type @p sh_type (e.g. SHT_INIT_ARRAY_TYPE),
+ *        in section-header order. Reads the section headers from @p m.image,
+ *        which must still be valid.
+ * @return How many there are; at most @p max are written to @p out.
+ */
+std::uint32_t section_ranges(const module& m, std::uint32_t sh_type,
+                             section_range* out, std::uint32_t max) noexcept;
+
 /// @brief Runtime address of an exported (defined, non-UND) symbol, or 0.
 std::uint32_t sym(const module& m, std::string_view name) noexcept;
 

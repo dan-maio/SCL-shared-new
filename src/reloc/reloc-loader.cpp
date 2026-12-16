@@ -269,8 +269,9 @@ loader::result<std::uint32_t> set_resolve(void* c, std::string_view nm) noexcept
 }
 }  // namespace
 
-loader::result<module> load(std::span<const std::byte> image, std::span<std::byte> arena,
-                            loader::symbol_source resolve) noexcept {
+namespace {
+loader::result<module> load_impl(std::span<const std::byte> image, std::span<std::byte> arena,
+                                 loader::symbol_source resolve, bool ctors) noexcept {
     loader_guard guard;
     module m{};
     uint32_t used = 0;
@@ -278,8 +279,32 @@ loader::result<module> load(std::span<const std::byte> image, std::span<std::byt
     if (auto e = apply_relocs(m, resolve);            e != error::OK) return loader::unexpected(e);
     if (auto e = register_unwind(&m, 1, arena, used); e != error::OK) return loader::unexpected(e);
     scl_cache_clean_invalidate(arena.data(), used);
-    run_ctors(m);
+    if (ctors) run_ctors(m);
     return m;
+}
+}  // namespace
+
+loader::result<module> load(std::span<const std::byte> image, std::span<std::byte> arena,
+                            loader::symbol_source resolve) noexcept {
+    return load_impl(image, arena, resolve, true);
+}
+
+loader::result<module> load_no_init(std::span<const std::byte> image, std::span<std::byte> arena,
+                                    loader::symbol_source resolve) noexcept {
+    return load_impl(image, arena, resolve, false);
+}
+
+std::uint32_t section_ranges(const module& m, std::uint32_t sh_type,
+                             section_range* out, std::uint32_t max) noexcept {
+    if (!m.valid) return 0;
+    sh_reader sh{m.image, m.shoff, m.shentsize};
+    std::uint32_t n = 0;
+    for (uint16_t i = 0; i < m.shnum; ++i) {
+        if (sh.f(i, SH_TYPE) != sh_type || m.sec_base[i] == 0) continue;
+        if (n < max && out) out[n] = section_range{m.sec_base[i], sh.f(i, SH_SIZE)};
+        ++n;
+    }
+    return n;
 }
 
 loader::result<module_set> load_set(std::span<const std::span<const std::byte>> images,
