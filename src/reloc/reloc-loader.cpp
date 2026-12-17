@@ -358,11 +358,14 @@ std::uint32_t sym(const module& m, std::string_view name) noexcept;   // fwd (be
 namespace {
 // Cross-module resolver for load_set: each placed module's exports first, then
 // the external resolver (main).
-struct set_ctx { module* mods; int n; loader::symbol_source ext; };
+struct set_ctx { module* mods; int n; loader::symbol_source ext; bool ext_first = false; };
 loader::result<std::uint32_t> set_resolve(void* c, std::string_view nm) noexcept {
     auto* s = static_cast<set_ctx*>(c);
+    if (s->ext_first)
+        if (auto r = s->ext(nm)) return r;
     for (int i = 0; i < s->n; ++i)
         if (std::uint32_t a = sym(s->mods[i], nm)) return a;
+    if (s->ext_first) return loader::unexpected(error::SYMBOL_NOT_FOUND);
     return s->ext(nm);
 }
 }  // namespace
@@ -450,7 +453,7 @@ loader::result<module_set> load_set(std::span<const std::span<const std::byte>> 
 
 loader::error load_split_set_no_init(
     std::span<const std::span<const std::byte>> images, area code, area data,
-    loader::symbol_source resolve, module_set& set) noexcept {
+    loader::symbol_source resolve, module_set& set, bool ext_first) noexcept {
     loader_guard guard;
     set = module_set{};
     if (images.empty() || images.size() > MAX_SET) return error::OUT_OF_MEMORY;
@@ -460,7 +463,7 @@ loader::error load_split_set_no_init(
             return e;
         ++set.n;
     }
-    set_ctx sc{ set.mods, set.n, resolve };                // phase 2: resolve all
+    set_ctx sc{ set.mods, set.n, resolve, ext_first };     // phase 2: resolve all
     loader::symbol_source ss{ set_resolve, &sc };
     for (int i = 0; i < set.n; ++i)
         if (auto e = apply_relocs(set.mods[i], ss); e != error::OK) return e;

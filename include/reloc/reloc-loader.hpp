@@ -174,9 +174,12 @@ std::uint32_t sym(const module_set& s, std::string_view name) noexcept;
 /// The caller runs the constructors (section_ranges()). In each module,
 /// `used` is the code area's end and `data_used` the data area's. The set
 /// is written to @p out (it is large: a caller may keep it off its stack).
+/// @p ext_first: an import goes to @p resolve first, then to the group's
+/// modules (in @p images order): what the caller gives wins over a module
+/// that happens to define the same name.
 loader::error load_split_set_no_init(
     std::span<const std::span<const std::byte>> images, area code, area data,
-    loader::symbol_source resolve, module_set& out) noexcept;
+    loader::symbol_source resolve, module_set& out, bool ext_first = false) noexcept;
 
 }  // namespace reloc
 
