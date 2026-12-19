@@ -21,6 +21,7 @@
 #ifndef RELOC_RELOC_LOADER_HPP
 #define RELOC_RELOC_LOADER_HPP
 
+#include "loader/byte-source.hpp"
 #include "loader/error.hpp"
 #include "loader/reloc-applier.hpp"   // loader::symbol_source
 #include <cstdint>
@@ -30,19 +31,20 @@
 namespace reloc {
 
 /// Fixed cap on section-header count (freestanding: no heap for the base table).
-inline constexpr int MAX_SECTIONS = 48;
+inline constexpr int MAX_SECTIONS = 64;
 /// Fixed cap on modules linked together by load_set().
 inline constexpr int MAX_SET = 16;
 
 /**
  * @brief A loaded ET_REL module. Its SHF_ALLOC sections live in @ref arena;
  *        `sec_base[i]` is the runtime address of section @c i (0 if unallocated).
- *        Keeps the original @ref image so exported symbols can be looked up
- *        (`.symtab`/`.strtab` are read from it on demand).
+ *        Keeps the original @ref image (or, for a streamed load, @ref source)
+ *        so exported symbols and section ranges can be read on demand.
  */
 struct module {
     std::span<std::byte>       arena{};       ///< RAM the sections were placed in.
     std::span<const std::byte> image{};       ///< Original ET_REL file bytes.
+    const loader::byte_source* source{};      ///< ET_REL source for streamed loads (image empty).
     std::uint32_t sec_base[MAX_SECTIONS]{};   ///< Runtime base per section index.
     std::uint32_t used{};                     ///< Bytes of @ref arena consumed.
     std::uint16_t shnum{};                    ///< Section-header count.
@@ -127,8 +129,8 @@ inline constexpr std::uint32_t SHT_FINI_ARRAY_TYPE = 15;   ///< `.fini_array`
 
 /**
  * @brief The loaded sections of ELF type @p sh_type (e.g. SHT_INIT_ARRAY_TYPE),
- *        in section-header order. Reads the section headers from @p m.image,
- *        which must still be valid.
+ *        in section-header order. Reads the section headers from @p m.image or
+ *        @p m.source, which must still be valid.
  * @return How many there are; at most @p max are written to @p out.
  */
 std::uint32_t section_ranges(const module& m, std::uint32_t sh_type,
@@ -180,6 +182,64 @@ std::uint32_t sym(const module_set& s, std::string_view name) noexcept;
 loader::error load_split_set_no_init(
     std::span<const std::span<const std::byte>> images, area code, area data,
     loader::symbol_source resolve, module_set& out, bool ext_first = false) noexcept;
+
+
+/**
+ * @brief Sink for a streamed load: receives the final code bytes in ascending
+ *        run-address order, starting at the `code_run` given in stream_options.
+ *        @p run is the address of `bytes[0]`; consecutive calls are contiguous.
+ *        The callback must copy the bytes before returning (they live in the
+ *        caller's scratch buffer). It may return an error to abort the load.
+ */
+struct stream_sink {
+    loader::error (*write)(void* ctx, std::uint32_t run,
+                           std::span<const std::byte> bytes) noexcept = nullptr;
+    void* ctx = nullptr;
+};
+
+/// Exact layout of a split module set, computed without copying any section.
+struct stream_layout {
+    std::uint32_t code_bytes{};    ///< Packed code sections + sorted .ARM.exidx table.
+    std::uint32_t data_bytes{};    ///< Packed writable sections.
+    std::uint32_t exidx_entries{}; ///< .ARM.exidx entries in the sorted table.
+    std::uint32_t exidx_offset{};  ///< Table offset from code_run (after code sections).
+};
+
+/// Options for load_split_set_stream_no_init().
+struct stream_options {
+    std::uint32_t        code_run{}; ///< Final run address of the code arena.
+    stream_sink          sink{};     ///< Receives relocated code, chunk by chunk.
+    std::span<std::byte> scratch{};  ///< Chunk workspace (at least 32 bytes; larger = fewer writes).
+    std::span<std::byte> exidx{};    ///< Scratch for sorted .ARM.exidx entries (>= entries * 8 bytes, 4-byte aligned).
+};
+
+/**
+ * @brief Measure a set of ET_REL sources for a split/streamed load: the exact
+ *        code and data bytes and .ARM.exidx entry count, without copying or
+ *        relocating any section. The sources are `loader::byte_source`s (for
+ *        example memory_byte_source over flash or an on-card file source).
+ * @return error::OK, or NOT_ELF / NOT_ARM32 / BAD_SECTION / OUT_OF_MEMORY.
+ */
+loader::error measure_split_set_no_init(
+    std::span<loader::byte_source* const> sources, stream_layout& out) noexcept;
+
+/**
+ * @brief Stream a set of ET_REL modules into a final code range and a RAM data
+ *        area, without ever holding the whole code image in RAM. The layout is
+ *        the same as load_split_set_no_init(): non-writable sections packed in
+ *        sources order at @p code_run, the sorted `.ARM.exidx` table at the end;
+ *        writable sections packed/relocated in @p data. Code is filled and
+ *        relocated one scratch-sized chunk at a time and handed to the sink in
+ *        ascending run-address order (so it can be programmed directly into a
+ *        flash extent). The caller registers the unwind table (`m.exidx_base` /
+ *        `m.exidx_count`) once the code is in place; this function does not.
+ *        Imports resolve to the group first, then to @p resolve (or @p resolve
+ *        first when @p ext_first). The caller runs constructors (section_ranges).
+ */
+loader::error load_split_set_stream_no_init(
+    std::span<loader::byte_source* const> sources, const stream_options& opt,
+    area data, loader::symbol_source resolve, module_set& out,
+    bool ext_first = false) noexcept;
 
 }  // namespace reloc
 
